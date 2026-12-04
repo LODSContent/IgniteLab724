@@ -42,12 +42,16 @@ try {
     # Get an ARM access token from the Azure IMDS managed identity endpoint. client_id selects the
     # user-assigned onboarding identity, not the system-assigned identity that the Machine Configuration
     # prerequisites policy adds. This must happen BEFORE the IMDS firewall block added below.
-    if ([string]::IsNullOrWhiteSpace($config.IdentityClientId)) {
+    # Check the property exists first: under StrictMode, reading a missing property throws a vaguer error.
+    $identityClientIdProperty = $config.PSObject.Properties['IdentityClientId']
+    if ($null -eq $identityClientIdProperty -or
+        [string]::IsNullOrWhiteSpace([string]$identityClientIdProperty.Value)) {
         throw 'IdentityClientId is missing from the configuration.'
     }
+    $identityClientId = [string]$identityClientIdProperty.Value
     $tokenUri = 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01' +
         '&resource=' + [Uri]::EscapeDataString('https://management.azure.com/') +
-        '&client_id=' + [Uri]::EscapeDataString($config.IdentityClientId)
+        '&client_id=' + [Uri]::EscapeDataString($identityClientId)
     $tokenMaxAttempts = 8
     $tokenRetrySeconds = 10
     $accessToken = $null
@@ -58,7 +62,8 @@ try {
                 -Method Get `
                 -Uri $tokenUri `
                 -Headers @{ Metadata = 'true' } `
-                -TimeoutSec 20
+                -TimeoutSec 20 `
+                -UseBasicParsing
             if ($null -ne $tokenResponse -and
                 $null -ne $tokenResponse.PSObject.Properties['access_token'] -and
                 -not [string]::IsNullOrWhiteSpace([string]$tokenResponse.access_token)) {
