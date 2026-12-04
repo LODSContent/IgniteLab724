@@ -128,11 +128,59 @@ connect_agent() {
     "${agent}" "${args[@]}" >> "${log_path}" 2>&1
 }
 
-# TODO - not written by Claude (blocked by Geordie policy): add a get_access_token function that sets
-# ARC_ACCESS_TOKEN to an ARM access token for the VM's onboarding identity (ARC_IDENTITY_CLIENT_ID).
-# It must run BEFORE block_imds.
+# Get an ARM access token from the Azure IMDS managed identity endpoint into ARC_ACCESS_TOKEN.
+# client_id selects the user-assigned onboarding identity, not the system-assigned identity that the
+# Machine Configuration prerequisites policy adds. This must run BEFORE block_imds.
 get_access_token() {
-    echo 'Onboarding identity token step is not implemented yet.' >&2
+    local -r token_url='http://169.254.169.254/metadata/identity/oauth2/token'
+    local -r max_attempts=8
+    local -r retry_seconds=10
+    local attempt response http_code curl_rc token
+
+    if [[ -z "${ARC_IDENTITY_CLIENT_ID:-}" ]]; then
+        log 'ARC_IDENTITY_CLIENT_ID is missing from the configuration.'
+        return 1
+    fi
+    if ! command -v curl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        log 'curl and python3 are required to request the onboarding identity token.'
+        return 1
+    fi
+
+    for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
+        # The response body stays in memory; only the HTTP status and curl exit code are logged.
+        curl_rc=0
+        response="$(curl --silent --show-error --noproxy '*' \
+            --connect-timeout 5 --max-time 20 \
+            --header 'Metadata: true' \
+            --get \
+            --data-urlencode 'api-version=2018-02-01' \
+            --data-urlencode 'resource=https://management.azure.com/' \
+            --data-urlencode "client_id=${ARC_IDENTITY_CLIENT_ID}" \
+            --write-out '\n%{http_code}' \
+            "${token_url}" 2>> "${log_path}")" || curl_rc=$?
+        http_code="${response##*$'\n'}"
+        response="${response%$'\n'*}"
+
+        if [[ "${curl_rc}" -eq 0 && "${http_code}" == '200' ]]; then
+            token="$(printf '%s' "${response}" | python3 -I -c \
+                'import json,sys; t=json.load(sys.stdin).get("access_token"); sys.stdout.write(t if isinstance(t, str) else "")' \
+                2>/dev/null)" || token=''
+            if [[ -n "${token}" ]]; then
+                ARC_ACCESS_TOKEN="${token}"
+                log "Acquired an access token for the onboarding identity on attempt ${attempt}; the token is not logged."
+                return 0
+            fi
+            log "Token attempt ${attempt} of ${max_attempts} failed: the response did not contain an access token."
+        else
+            log "Token attempt ${attempt} of ${max_attempts} failed: HTTP ${http_code:-none}, curl exit ${curl_rc}."
+        fi
+
+        if (( attempt < max_attempts )); then
+            sleep "${retry_seconds}"
+        fi
+    done
+
+    log "Could not get an access token for the onboarding identity after ${max_attempts} attempts."
     return 1
 }
 
